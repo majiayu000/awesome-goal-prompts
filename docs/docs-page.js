@@ -220,16 +220,19 @@ async function selectDoc(id, updateHash) {
 
 async function loadMarkdown(doc) {
   const path = docPath(doc);
-  if (state.cache.has(path)) {
-    return state.cache.get(path);
+  const cached = state.cache.get(path);
+  if (cached?.markdown !== undefined) {
+    return cached.markdown;
   }
+  // A later request for this path replaces the entry before either response arrives.
+  const entry = {};
+  state.cache.set(path, entry);
   const response = await fetch(path);
   if (!response.ok) {
     throw new Error(`${response.status} ${response.statusText}`);
   }
-  const markdown = await response.text();
-  state.cache.set(path, markdown);
-  return markdown;
+  entry.markdown = await response.text();
+  return entry.markdown;
 }
 
 function renderMarkdown(markdown) {

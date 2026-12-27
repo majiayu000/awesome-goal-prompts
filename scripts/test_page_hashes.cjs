@@ -254,6 +254,10 @@ for (const initial of ["en", "zh"]) {
     await race.success(0);
     await race.failure(1);
     race.expect(initial, "done", /request-2/);
+    race.hashchange();
+    await settle();
+    assert.equal(race.requests.length, 3);
+    race.expect(initial, "done", /request-2/);
   });
 
   test(`docs same-ID repeated hashchange and latest error for ${initial}`, async () => {
