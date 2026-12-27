@@ -19,6 +19,7 @@ const docs = [
 const state = {
   lang: detectInitialLang(),
   current: "",
+  selectionGeneration: 0,
   cache: new Map(),
 };
 
@@ -176,6 +177,8 @@ function updateDocumentMeta(doc) {
 }
 
 async function selectDoc(id, updateHash) {
+  // A new selection supersedes even a pending load of the same document and language.
+  const generation = ++state.selectionGeneration;
   const doc = docs.find((item) => item.id === id) || docs[0];
   state.current = doc.id;
   renderDocList();
@@ -198,30 +201,38 @@ async function selectDoc(id, updateHash) {
 
   try {
     const markdown = await loadMarkdown(doc);
-    clearAndAppend(els.content, [renderMarkdown(markdown)]);
+    if (generation === state.selectionGeneration) {
+      clearAndAppend(els.content, [renderMarkdown(markdown)]);
+    }
   } catch (error) {
+    if (generation !== state.selectionGeneration) return;
     const message = document.createElement("p");
     message.className = "doc-error";
     message.textContent = `${t("docsFailed")} ${error.message}`;
     clearAndAppend(els.content, [message]);
   } finally {
-    els.content.classList.remove("is-loading");
-    els.content.setAttribute("aria-busy", "false");
+    if (generation === state.selectionGeneration) {
+      els.content.classList.remove("is-loading");
+      els.content.setAttribute("aria-busy", "false");
+    }
   }
 }
 
 async function loadMarkdown(doc) {
   const path = docPath(doc);
-  if (state.cache.has(path)) {
-    return state.cache.get(path);
+  const cached = state.cache.get(path);
+  if (cached?.markdown !== undefined) {
+    return cached.markdown;
   }
+  // A later request for this path replaces the entry before either response arrives.
+  const entry = {};
+  state.cache.set(path, entry);
   const response = await fetch(path);
   if (!response.ok) {
     throw new Error(`${response.status} ${response.statusText}`);
   }
-  const markdown = await response.text();
-  state.cache.set(path, markdown);
-  return markdown;
+  entry.markdown = await response.text();
+  return entry.markdown;
 }
 
 function renderMarkdown(markdown) {

@@ -21,12 +21,19 @@ function element(tag = "div") {
     dataset: {},
     children: [],
     attributes: {},
-    classList: { add() {}, remove() {}, toggle() {} },
+    classList: {
+      classes: new Set(),
+      add(name) { this.classes.add(name); },
+      remove(name) { this.classes.delete(name); },
+      toggle(name, force) { if (force) this.add(name); else this.remove(name); },
+      contains(name) { return this.classes.has(name); },
+    },
     appendChild(child) { this.children.push(child); },
     replaceChildren(...children) { this.children = children; },
     setAttribute(name, value) { this.attributes[name] = value; },
     removeAttribute(name) { delete this.attributes[name]; },
-    addEventListener() {},
+    listeners: new Map(),
+    addEventListener(name, listener) { this.listeners.set(name, listener); },
     querySelectorAll() { return []; },
   };
 }
@@ -35,11 +42,16 @@ function textOf(node) {
   return node.textContent + node.children.map(textOf).join("");
 }
 
-async function page(name, hash, fetchImpl) {
+async function page(name, hash, fetchImpl, { initialLang, deferred = false } = {}) {
   const elements = new Map();
   const listeners = new Map();
   const requests = [];
   const pending = [];
+  const langButtons = (initialLang ? ["en", "zh"] : []).map((lang) => {
+    const button = element("button");
+    button.dataset.langOption = lang;
+    return button;
+  });
   const document = {
     documentElement: element("html"),
     body: element("body"),
@@ -47,14 +59,14 @@ async function page(name, hash, fetchImpl) {
       if (!elements.has(selector)) elements.set(selector, element());
       return elements.get(selector);
     },
-    querySelectorAll() { return []; },
+    querySelectorAll(selector) { return selector === "[data-lang-option]" ? langButtons : []; },
     createElement: element,
     createDocumentFragment: () => element("fragment"),
     createTextNode(text) { return { textContent: text, children: [] }; },
   };
   const window = {
-    location: { hash, search: "", href: `https://example.com/${name}${hash}` },
-    localStorage: { getItem: () => null },
+    location: { hash, search: initialLang ? "?lang=" + initialLang : "", href: `https://example.com/${name}${hash}` },
+    localStorage: { getItem: () => null, setItem() {} },
     addEventListener(name, listener) { listeners.set(name, listener); },
   };
   const context = vm.createContext({
@@ -74,9 +86,11 @@ async function page(name, hash, fetchImpl) {
   for (const [, script] of html.matchAll(/<script src="([^"]+)" defer><\/script>/g)) {
     vm.runInContext(readFileSync(path.join(docsDir, script), "utf8"), context, { filename: script });
   }
-  await Promise.allSettled(pending);
-  await settle();
-  return { elements, listeners, window, context, requests };
+  if (!deferred) {
+    await Promise.allSettled(pending);
+    await settle();
+  }
+  return { elements, listeners, window, context, requests, document, langButtons };
 }
 
 for (const hash of ["#%", "#%E0%A4%A", "#%FF", "#%C0%AF"]) {
@@ -167,3 +181,110 @@ test("unexpected decoding errors still propagate", async () => {
   vm.runInContext('decodeURIComponent = () => { throw new Error("unexpected decoder failure"); }', context);
   assert.throws(() => vm.runInContext("getRequestedDoc()", context), /unexpected decoder failure/);
 });
+
+// Exercise actual click/hash handlers and defer individual HTTP/body completions.
+async function docsRace(initialLang) {
+  const requests = [];
+  const app = await page("docs.html", "#how-to-write", (url) => new Promise((resolve, reject) => {
+    requests.push({ url, resolve, reject });
+  }), { initialLang, deferred: true });
+  const content = app.elements.get("#doc-content");
+  const click = (lang) => app.langButtons.find((button) => button.dataset.langOption === lang).listeners.get("click")();
+  const hashchange = () => app.listeners.get("hashchange")();
+  const success = async (index) => {
+    const request = requests[index];
+    request.resolve({
+      ok: true,
+      text: async () => readFileSync(path.join(docsDir, request.url), "utf8") + "\n\nrequest-" + index,
+    });
+    await settle();
+  };
+  const failure = async (index) => {
+    requests[index].reject(new Error("failure-" + index));
+    await settle();
+  };
+  const expect = (lang, phase, marker) => {
+    assert.equal(app.document.body.dataset.lang, lang);
+    assert.equal(app.document.documentElement.lang, lang === "zh" ? "zh-CN" : "en");
+    for (const button of app.langButtons) {
+      assert.equal(button.attributes["aria-pressed"], String(button.dataset.langOption === lang));
+    }
+    assert.equal(content.attributes["aria-busy"], String(phase === "pending"));
+    assert.equal(content.classList.contains("is-loading"), phase === "pending");
+    assert.equal(content.children[0].className, phase === "pending" ? "doc-loading" : phase === "error" ? "doc-error" : undefined);
+    if (marker) assert.ok(marker.test(textOf(content)), "Expected visible generation " + marker);
+  };
+  return { requests, click, hashchange, success, failure, expect };
+}
+
+for (const initial of ["en", "zh"]) {
+  const other = initial === "en" ? "zh" : "en";
+  for (const staleFails of [false, true]) {
+    for (const newestFails of [false, true]) {
+      for (const newestFirst of [false, true]) {
+        test(`docs ${initial}→${other}, staleFails=${staleFails}, newestFails=${newestFails}, newestFirst=${newestFirst}`, async () => {
+          const race = await docsRace(initial);
+          race.click(other);
+          assert.equal(race.requests.length, 2);
+          const older = () => staleFails ? race.failure(0) : race.success(0);
+          const newer = () => newestFails ? race.failure(1) : race.success(1);
+          const final = () => race.expect(other, newestFails ? "error" : "done", newestFails ? /failure-1/ : /request-1/);
+          if (newestFirst) {
+            await newer();
+            final();
+            await older();
+          } else {
+            await older();
+            race.expect(other, "pending");
+            await newer();
+          }
+          final();
+        });
+      }
+    }
+  }
+
+  test(`docs rapid ${initial}→${other}→${initial} uses newest generation even for same path`, async () => {
+    const race = await docsRace(initial);
+    race.click(other);
+    race.click(initial);
+    assert.equal(race.requests.length, 3);
+    await race.success(2);
+    race.expect(initial, "done", /request-2/);
+    await race.success(0);
+    await race.failure(1);
+    race.expect(initial, "done", /request-2/);
+    race.hashchange();
+    await settle();
+    assert.equal(race.requests.length, 3);
+    race.expect(initial, "done", /request-2/);
+  });
+
+  test(`docs same-ID repeated hashchange and latest error for ${initial}`, async () => {
+    const race = await docsRace(initial);
+    race.hashchange();
+    race.hashchange();
+    assert.equal(race.requests.length, 3);
+    await race.failure(2);
+    race.expect(initial, "error", /failure-2/);
+    await race.success(0);
+    await race.success(1);
+    race.expect(initial, "error", /failure-2/);
+  });
+
+  test(`docs cache hit for ${initial} while other language is pending`, async () => {
+    const race = await docsRace(initial);
+    await race.success(0);
+    race.click(other);
+    race.click(initial);
+    await settle();
+    assert.equal(race.requests.length, 2);
+    race.expect(initial, "done", /request-0/);
+    await race.success(1);
+    race.expect(initial, "done", /request-0/);
+    race.click(other);
+    await settle();
+    assert.equal(race.requests.length, 2);
+    race.expect(other, "done", /request-1/);
+  });
+}
