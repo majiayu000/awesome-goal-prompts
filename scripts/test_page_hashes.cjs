@@ -288,3 +288,47 @@ for (const initial of ["en", "zh"]) {
     race.expect(other, "done", /request-1/);
   });
 }
+
+test("catalog search scores each scoped entry at most once with the same result order", async () => {
+  const app = await page("index.html", "", undefined, { initialLang: "en" });
+  const ctx = app.context;
+  const run = (code) => vm.runInContext(code, ctx);
+  run("const originalSearchScore = searchScore; let scoreCalls = 0; searchScore = (...args) => { scoreCalls++; return originalSearchScore(...args); };");
+  const input = app.elements.get("#search-input");
+  const queries = ["agent", "docs", "测试失败", "api migration", "...", "no-such-catalog-query", "", "  CI  "];
+  const scopes = [
+    ["all", "all", "all"],
+    ["all", "all", "source-backed"],
+    [entries[0].category, "all", "all"],
+    ["all", entries[0].difficulty, "all"],
+  ];
+  for (const [category, difficulty, origin] of scopes) {
+    for (const query of queries) {
+      run(`Object.assign(state, ${JSON.stringify({category, difficulty, origin})})`);
+      input.value = query;
+      const expected = run(`
+        (() => {
+          const query = normalize(els.search.value.trim());
+          const scoped = state.entries.filter(entry =>
+            (state.category === "all" || entry.category === state.category)
+            && (state.difficulty === "all" || entry.difficulty === state.difficulty)
+            && (state.origin === "all" || entry.origin === state.origin));
+          const ordered = scoped.filter(entry => !query || originalSearchScore(entry, query) > 0)
+            .sort((a, b) => query ? originalSearchScore(b, query) - originalSearchScore(a, query) :
+              state.entries.findIndex(entry => entry.id === a.id) - state.entries.findIndex(entry => entry.id === b.id));
+          return JSON.stringify({ ids: ordered.map(entry => entry.id), count: query ? scoped.length : 0,
+            selected: ordered.some(entry => state.selected && entry.id === state.selected.id)
+              ? state.selected.id : ordered[0]?.id ?? null });
+        })()
+      `);
+      run("scoreCalls = 0");
+      input.listeners.get("compositionend")();
+      const actual = run("JSON.stringify({ids: state.filtered.map(entry => entry.id), count: scoreCalls, selected: state.selected?.id ?? null})");
+      const {count: calls, ...actualOutput} = JSON.parse(actual);
+      const {count: expectedCalls, ...expectedOutput} = JSON.parse(expected);
+      const name = JSON.stringify({category, difficulty, origin, query});
+      assert.deepEqual(actualOutput, expectedOutput, name);
+      assert.equal(calls, expectedCalls, name);
+    }
+  }
+});

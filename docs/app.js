@@ -354,28 +354,24 @@ function renderVerifyList(el, items) {
   clearAndAppend(el, children);
 }
 
-function matchesSearch(entry, query) {
-  if (!query) {
-    return true;
-  }
-  return searchScore(entry, query) > 0;
-}
-
 function applyFilters() {
   const query = normalize(els.search.value.trim());
-  state.filtered = state.entries
-    .filter((entry) => {
-      return matchesSearch(entry, query)
-      && (state.category === "all" || entry.category === state.category)
-      && (state.difficulty === "all" || entry.difficulty === state.difficulty)
-      && (state.origin === "all" || entry.origin === state.origin);
-    })
-    .sort((a, b) => {
-      if (!query) {
-        return state.entries.findIndex((entry) => entry.id === a.id) - state.entries.findIndex((entry) => entry.id === b.id);
-      }
-      return searchScore(b, query) - searchScore(a, query);
-    });
+  const scoped = state.entries.filter((entry) =>
+    (state.category === "all" || entry.category === state.category)
+    && (state.difficulty === "all" || entry.difficulty === state.difficulty)
+    && (state.origin === "all" || entry.origin === state.origin)
+  );
+  if (query) {
+    state.filtered = scoped
+      .map((entry) => ({ entry, score: searchScore(entry, query) }))
+      .filter(({ score }) => score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map(({ entry }) => entry);
+  } else {
+    state.filtered = scoped.sort((a, b) =>
+      state.entries.findIndex((entry) => entry.id === a.id) - state.entries.findIndex((entry) => entry.id === b.id)
+    );
+  }
 
   if (!state.filtered.some((entry) => state.selected && entry.id === state.selected.id)) {
     state.selected = state.filtered[0] || null;
